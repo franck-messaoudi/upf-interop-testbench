@@ -1,0 +1,41 @@
+# OAI UPF, simple-switch datapath (open5gs core), used with compose.yaml:
+#   ./testbench up open5gs --datapath simple-switch
+# The UPF runs in its own network namespace: it creates tun0, routes and NAT
+# rules, which must not land on the host. It takes the addresses the eBPF UPF
+# has on the host (10.33.33.1 N4, 192.168.71.129 N3, 192.168.72.129 N6; the testbench
+# moves the bridge gateways out of the way), so the SMF, gNB and DN configs are
+# the same for both datapaths. Its interfaces are renamed to the bridge names
+# the UPF config uses.
+
+services:
+  oai-upf:
+    container_name: oai-upf
+    image: ${UPF_IMAGE:-oaisoftwarealliance/oai-upf:develop}
+    volumes: ["${UPF_CONFIG:-./conf/upf.yaml}:/openair-upf/etc/config.yaml:ro"]
+    privileged: true
+    sysctls: { net.ipv4.ip_forward: 1, net.ipv4.conf.all.rp_filter: 0 }
+    extra_hosts: ["oai-ext-dn:192.168.72.135"]
+    networks:
+      open5gs: { ipv4_address: 10.33.33.1 }
+      n3_net: { ipv4_address: 192.168.71.129 }
+      n6_net: { ipv4_address: 192.168.72.129 }
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        # Name each interface after the bridge it is on, as the UPF config expects.
+        rename() {
+          dev=$$(ip -o -4 addr show | awk -v a="$$1" 'index($$4, a "/") == 1 {print $$2}')
+          [ -n "$$dev" ] && [ "$$dev" != "$$2" ] || return 0
+          ip link set "$$dev" down && ip link set "$$dev" name "$$2" && ip link set "$$2" up
+        }
+        rename 10.33.33.1 demo-open5gs
+        rename 192.168.71.129 demo-n3
+        rename 192.168.72.129 demo-n6
+        # Uplink from the UE pool and from the framed subnet leaves through the DN.
+        for net in 10.45.0.0/24 192.168.128.0/24; do
+          while ip rule del from $$net lookup 200 2>/dev/null; do :; done
+          ip rule add from $$net lookup 200
+        done
+        ip route replace default via 192.168.72.135 dev demo-n6 table 200
+        exec sh /openair-upf/bin/entrypoint.sh /openair-upf/bin/oai_upf -c /openair-upf/etc/config.yaml -o

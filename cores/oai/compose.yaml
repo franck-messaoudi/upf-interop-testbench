@@ -1,0 +1,119 @@
+# OAI-CN5G core + data network. The OAI UPF is in compose.upf-<datapath>.yaml.
+#
+# All NFs share conf/config.yaml. The UPF mounts ${UPF_CONFIG}, which the
+# testbench writes to .run/ with the requested feature flags applied.
+# UPF_IMAGE selects the UPF build under test.
+
+services:
+  mysql:
+    container_name: mysql
+    image: mysql:8.0
+    volumes:
+      - ./database/oai_db.sql:/docker-entrypoint-initdb.d/oai_db.sql:ro
+    environment:
+      MYSQL_DATABASE: oai_db
+      MYSQL_USER: test
+      MYSQL_PASSWORD: test
+      MYSQL_ROOT_PASSWORD: linux
+    healthcheck:
+      test: ["CMD-SHELL", "mysql -uroot -plinux -D oai_db -e 'SELECT 1 FROM AuthenticationSubscription LIMIT 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    networks:
+      public_net: { ipv4_address: 192.168.70.131 }
+
+  oai-nrf:
+    container_name: oai-nrf
+    image: oaisoftwarealliance/oai-nrf:${OAI_CN_TAG:-develop}
+    volumes: [./conf/config.yaml:/openair-nrf/etc/config.yaml:ro]
+    networks:
+      public_net: { ipv4_address: 192.168.70.130 }
+
+  oai-udr:
+    container_name: oai-udr
+    image: oaisoftwarealliance/oai-udr:${OAI_CN_TAG:-develop}
+    volumes: [./conf/config.yaml:/openair-udr/etc/config.yaml:ro]
+    depends_on: [mysql, oai-nrf]
+    networks:
+      public_net: { ipv4_address: 192.168.70.136 }
+
+  oai-udm:
+    container_name: oai-udm
+    image: oaisoftwarealliance/oai-udm:${OAI_CN_TAG:-develop}
+    volumes: [./conf/config.yaml:/openair-udm/etc/config.yaml:ro]
+    depends_on: [oai-nrf]
+    networks:
+      public_net: { ipv4_address: 192.168.70.137 }
+
+  oai-ausf:
+    container_name: oai-ausf
+    image: oaisoftwarealliance/oai-ausf:${OAI_CN_TAG:-develop}
+    volumes: [./conf/config.yaml:/openair-ausf/etc/config.yaml:ro]
+    depends_on: [oai-nrf]
+    networks:
+      public_net: { ipv4_address: 192.168.70.138 }
+
+  oai-amf:
+    container_name: oai-amf
+    image: oaisoftwarealliance/oai-amf:${OAI_CN_TAG:-develop}
+    volumes: [./conf/config.yaml:/openair-amf/etc/config.yaml:ro]
+    depends_on: [oai-nrf]
+    networks:
+      public_net: { ipv4_address: 192.168.70.132 }
+
+  oai-smf:
+    container_name: oai-smf
+    image: oaisoftwarealliance/oai-smf:${OAI_CN_TAG:-develop}
+    volumes: [./conf/config.yaml:/openair-smf/etc/config.yaml:ro]
+    depends_on: [oai-nrf]
+    extra_hosts: ["oai-upf:192.168.70.129"]
+    networks:
+      public_net: { ipv4_address: 192.168.70.133 }
+
+  oai-pcf:
+    container_name: oai-pcf
+    image: oaisoftwarealliance/oai-pcf:${OAI_CN_TAG:-develop}
+    volumes:
+      - ./policies:/openair-pcf/policies:ro
+      - ./conf/config.yaml:/openair-pcf/etc/config.yaml:ro
+    depends_on: [oai-nrf]
+    networks:
+      public_net: { ipv4_address: 192.168.70.139 }
+
+  oai-ext-dn:
+    container_name: oai-ext-dn
+    image: oaisoftwarealliance/trf-gen-cn5g:latest
+    privileged: true
+    init: true
+    environment:
+      EBPF_GW_SETUP: "yes"
+      EBPF_GW_N6_IP_ADDR: 192.168.72.135
+      GW_SGI_IP_ADDR: 192.168.70.135
+      GW_N3_IP_ADDR: 192.168.71.135
+      UE_IP_ADDRESS_POOL: 12.1.1.0/24
+      N6_UPF_IP_ADDR: 192.168.72.129
+      SGI_DEMO_OAI_ADDR: "${TB_GW_PUBLIC:-192.168.70.1}"
+    healthcheck:
+      test: ["CMD-SHELL", "ip r | grep -q 12.1.1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      public_net: { ipv4_address: 192.168.70.135 }
+      n3_net: { ipv4_address: 192.168.71.135 }
+      n6_net: { ipv4_address: 192.168.72.135 }
+
+networks:
+  public_net:
+    name: demo-oai-public-net
+    driver_opts: { com.docker.network.bridge.name: demo-oai }
+    ipam: { config: [{ subnet: 192.168.70.0/24, gateway: "${TB_GW_PUBLIC:-192.168.70.1}" }] }
+  n3_net:
+    name: demo-oai-n3-net
+    driver_opts: { com.docker.network.bridge.name: demo-n3 }
+    ipam: { config: [{ subnet: 192.168.71.0/24, gateway: "${TB_GW_N3:-192.168.71.1}" }] }
+  n6_net:
+    name: demo-oai-n6-net
+    driver_opts: { com.docker.network.bridge.name: demo-n6 }
+    ipam: { config: [{ subnet: 192.168.72.128/26, gateway: "${TB_GW_N6:-192.168.72.129}" }] }

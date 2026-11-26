@@ -1,0 +1,3 @@
+# Everything except the n4 suite. That one has its own dependencies
+# (pfcpkit, scapy, pytest): cd tests/n4 && pip install -e '.[dev]'
+robotframework>=6.1

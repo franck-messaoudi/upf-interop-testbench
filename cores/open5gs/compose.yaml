@@ -1,0 +1,138 @@
+# open5gs core (images: github.com/Borjis131/docker-open5gs) + OAI UPF + data network.
+# The open5gs UPF is replaced by the OAI UPF; the SMF reaches it over N4 at 10.33.33.1.
+# OPEN5GS_CONF picks the NF config generation (v2.6 or v2.7), set by core.env.
+
+x-open5gs: &nf
+  networks: [open5gs]
+  depends_on: [nrf]
+
+services:
+  db:
+    container_name: open5gs-db
+    image: mongo:${MONGO_VERSION:-8.0}
+    command: mongod --bind_ip 0.0.0.0 --port 27017
+    volumes: [./mongo-init:/docker-entrypoint-initdb.d:ro]
+    networks:
+      open5gs: { aliases: [db.open5gs.org] }
+
+  nrf:
+    container_name: open5gs-nrf
+    image: ghcr.io/borjis131/nrf:${OPEN5GS_VERSION:?}
+    command: -c /etc/open5gs/custom/nrf.yaml
+    volumes: ["./conf/${OPEN5GS_CONF:?}/nrf.yaml:/etc/open5gs/custom/nrf.yaml:ro"]
+    networks:
+      open5gs: { aliases: [nrf.open5gs.org] }
+
+  ausf:
+    <<: *nf
+    container_name: open5gs-ausf
+    image: ghcr.io/borjis131/ausf:${OPEN5GS_VERSION:?}
+    command: -c /etc/open5gs/custom/ausf.yaml
+    volumes: ["./conf/${OPEN5GS_CONF:?}/ausf.yaml:/etc/open5gs/custom/ausf.yaml:ro"]
+    networks:
+      open5gs: { aliases: [ausf.open5gs.org] }
+
+  udm:
+    <<: *nf
+    container_name: open5gs-udm
+    image: ghcr.io/borjis131/udm:${OPEN5GS_VERSION:?}
+    command: -c /etc/open5gs/custom/udm.yaml
+    volumes: ["./conf/${OPEN5GS_CONF:?}/udm.yaml:/etc/open5gs/custom/udm.yaml:ro"]
+    networks:
+      open5gs: { aliases: [udm.open5gs.org] }
+
+  udr:
+    <<: *nf
+    container_name: open5gs-udr
+    image: ghcr.io/borjis131/udr:${OPEN5GS_VERSION:?}
+    command: -c /etc/open5gs/custom/udr.yaml
+    restart: unless-stopped
+    depends_on: [db, nrf]
+    volumes: ["./conf/${OPEN5GS_CONF:?}/udr.yaml:/etc/open5gs/custom/udr.yaml:ro"]
+    networks:
+      open5gs: { aliases: [udr.open5gs.org] }
+
+  nssf:
+    <<: *nf
+    container_name: open5gs-nssf
+    image: ghcr.io/borjis131/nssf:${OPEN5GS_VERSION:?}
+    command: -c /etc/open5gs/custom/nssf.yaml
+    volumes: ["./conf/${OPEN5GS_CONF:?}/nssf.yaml:/etc/open5gs/custom/nssf.yaml:ro"]
+    networks:
+      open5gs: { aliases: [nssf.open5gs.org] }
+
+  bsf:
+    <<: *nf
+    container_name: open5gs-bsf
+    image: ghcr.io/borjis131/bsf:${OPEN5GS_VERSION:?}
+    command: -c /etc/open5gs/custom/bsf.yaml
+    volumes: ["./conf/${OPEN5GS_CONF:?}/bsf.yaml:/etc/open5gs/custom/bsf.yaml:ro"]
+    networks:
+      open5gs: { aliases: [bsf.open5gs.org] }
+
+  pcf:
+    <<: *nf
+    container_name: open5gs-pcf
+    image: ghcr.io/borjis131/pcf:${OPEN5GS_VERSION:?}
+    command: -c /etc/open5gs/custom/pcf.yaml
+    restart: unless-stopped
+    depends_on: [db, nrf]
+    volumes: ["./conf/${OPEN5GS_CONF:?}/pcf.yaml:/etc/open5gs/custom/pcf.yaml:ro"]
+    networks:
+      open5gs: { aliases: [pcf.open5gs.org] }
+
+  amf:
+    <<: *nf
+    container_name: open5gs-amf
+    image: ghcr.io/borjis131/amf:${OPEN5GS_VERSION:?}
+    command: -c /etc/open5gs/custom/amf.yaml
+    volumes: ["./conf/${OPEN5GS_CONF:?}/amf.yaml:/etc/open5gs/custom/amf.yaml:ro"]
+    networks:
+      open5gs: { aliases: [amf.open5gs.org] }
+
+  smf:
+    <<: *nf
+    container_name: open5gs-smf
+    image: ghcr.io/borjis131/smf:${OPEN5GS_VERSION:?}
+    command: -c /etc/open5gs/custom/smf.yaml
+    depends_on: [nrf, oai-upf]
+    volumes: ["./conf/${OPEN5GS_CONF:?}/smf.yaml:/etc/open5gs/custom/smf.yaml:ro"]
+    networks:
+      open5gs: { aliases: [smf.open5gs.org] }
+
+  oai-ext-dn:
+    container_name: oai-ext-dn
+    image: oaisoftwarealliance/trf-gen-cn5g:latest
+    privileged: true
+    init: true
+    environment:
+      EBPF_GW_SETUP: "yes"
+      EBPF_GW_N6_IP_ADDR: 192.168.72.135
+      GW_SGI_IP_ADDR: 10.33.33.135
+      GW_N3_IP_ADDR: 192.168.71.135
+      UE_IP_ADDRESS_POOL: 10.45.0.0/24
+      N6_UPF_IP_ADDR: 192.168.72.129
+      SGI_DEMO_OAI_ADDR: "${TB_GW_PUBLIC:-10.33.33.1}"
+    healthcheck:
+      test: ["CMD-SHELL", "ip r | grep -q 10.45.0"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      open5gs: { ipv4_address: 10.33.33.135 }
+      n3_net: { ipv4_address: 192.168.71.135 }
+      n6_net: { ipv4_address: 192.168.72.135 }
+
+networks:
+  open5gs:
+    name: open5gs
+    driver_opts: { com.docker.network.bridge.name: demo-open5gs }
+    ipam: { config: [{ subnet: 10.33.33.0/24, ip_range: 10.33.33.64/26, gateway: "${TB_GW_PUBLIC:-10.33.33.1}" }] }
+  n3_net:
+    name: demo-open5gs-n3-net
+    driver_opts: { com.docker.network.bridge.name: demo-n3 }
+    ipam: { config: [{ subnet: 192.168.71.128/26, gateway: "${TB_GW_N3:-192.168.71.129}" }] }
+  n6_net:
+    name: demo-open5gs-n6-net
+    driver_opts: { com.docker.network.bridge.name: demo-n6 }
+    ipam: { config: [{ subnet: 192.168.72.128/26, gateway: "${TB_GW_N6:-192.168.72.129}" }] }

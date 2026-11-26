@@ -1,0 +1,160 @@
+# free5gc core (images: hub.docker.com/u/free5gc) + OAI UPF + data network.
+# The free5gc UPF is replaced by the OAI UPF. FREE5GC_CERT_DIR holds the NF
+# key pairs the testbench generates before start-up (free5gc uses OAuth on SBI).
+
+x-free5gc: &nf
+  environment: { GIN_MODE: release }
+  depends_on: [free5gc-nrf]
+
+services:
+  db:
+    container_name: mongodb
+    image: mongo:4.0
+    command: mongod --port 27017
+    volumes: [./mongo-init:/docker-entrypoint-initdb.d:ro]
+    networks:
+      free5gc: { aliases: [db] }
+
+  free5gc-nrf:
+    container_name: free5gc-nrf
+    image: free5gc/nrf:${FREE5GC_VERSION:?}
+    command: ./nrf -c ./config/nrfcfg.yaml
+    environment: { DB_URI: mongodb://db/free5gc, GIN_MODE: release }
+    depends_on: [db]
+    volumes:
+      - ./conf/nrfcfg.yaml:/free5gc/config/nrfcfg.yaml:ro
+      - ${FREE5GC_CERT_DIR:?}:/free5gc/cert
+    networks:
+      free5gc: { aliases: [nrf.free5gc.org] }
+
+  free5gc-amf:
+    <<: *nf
+    container_name: free5gc-amf
+    image: free5gc/amf:${FREE5GC_VERSION:?}
+    command: ./amf -c ./config/amfcfg.yaml
+    volumes:
+      - ./conf/amfcfg.yaml:/free5gc/config/amfcfg.yaml:ro
+      - ${FREE5GC_CERT_DIR:?}:/free5gc/cert
+    networks:
+      free5gc: { ipv4_address: 10.100.200.16, aliases: [amf.free5gc.org] }
+
+  free5gc-ausf:
+    <<: *nf
+    container_name: free5gc-ausf
+    image: free5gc/ausf:${FREE5GC_VERSION:?}
+    command: ./ausf -c ./config/ausfcfg.yaml
+    volumes:
+      - ./conf/ausfcfg.yaml:/free5gc/config/ausfcfg.yaml:ro
+      - ${FREE5GC_CERT_DIR:?}:/free5gc/cert
+    networks:
+      free5gc: { aliases: [ausf.free5gc.org] }
+
+  free5gc-nssf:
+    <<: *nf
+    container_name: free5gc-nssf
+    image: free5gc/nssf:${FREE5GC_VERSION:?}
+    command: ./nssf -c ./config/nssfcfg.yaml
+    volumes:
+      - ./conf/nssfcfg.yaml:/free5gc/config/nssfcfg.yaml:ro
+      - ${FREE5GC_CERT_DIR:?}:/free5gc/cert
+    networks:
+      free5gc: { aliases: [nssf.free5gc.org] }
+
+  free5gc-pcf:
+    <<: *nf
+    container_name: free5gc-pcf
+    image: free5gc/pcf:${FREE5GC_VERSION:?}
+    command: ./pcf -c ./config/pcfcfg.yaml
+    volumes:
+      - ./conf/pcfcfg.yaml:/free5gc/config/pcfcfg.yaml:ro
+      - ${FREE5GC_CERT_DIR:?}:/free5gc/cert
+    networks:
+      free5gc: { aliases: [pcf.free5gc.org] }
+
+  free5gc-smf:
+    <<: *nf
+    container_name: free5gc-smf
+    image: free5gc/smf:${FREE5GC_VERSION:?}
+    command: ./smf -c ./config/smfcfg.yaml -u ./config/uerouting.yaml
+    depends_on: [free5gc-nrf, oai-upf]
+    volumes:
+      - ./conf/smfcfg.yaml:/free5gc/config/smfcfg.yaml:ro
+      - ./conf/uerouting.yaml:/free5gc/config/uerouting.yaml:ro
+      - ${FREE5GC_CERT_DIR:?}:/free5gc/cert
+    networks:
+      free5gc: { aliases: [smf.free5gc.org] }
+
+  free5gc-udm:
+    <<: *nf
+    container_name: free5gc-udm
+    image: free5gc/udm:${FREE5GC_VERSION:?}
+    command: ./udm -c ./config/udmcfg.yaml
+    depends_on: [db, free5gc-nrf]
+    volumes:
+      - ./conf/udmcfg.yaml:/free5gc/config/udmcfg.yaml:ro
+      - ${FREE5GC_CERT_DIR:?}:/free5gc/cert
+    networks:
+      free5gc: { aliases: [udm.free5gc.org] }
+
+  free5gc-udr:
+    <<: *nf
+    container_name: free5gc-udr
+    image: free5gc/udr:${FREE5GC_VERSION:?}
+    command: ./udr -c ./config/udrcfg.yaml
+    environment: { DB_URI: mongodb://db/free5gc, GIN_MODE: release }
+    depends_on: [db, free5gc-nrf]
+    volumes:
+      - ./conf/udrcfg.yaml:/free5gc/config/udrcfg.yaml:ro
+      - ${FREE5GC_CERT_DIR:?}:/free5gc/cert
+    networks:
+      free5gc: { aliases: [udr.free5gc.org] }
+
+  free5gc-chf:
+    <<: *nf
+    container_name: free5gc-chf
+    image: free5gc/chf:${FREE5GC_VERSION:?}
+    command: ./chf -c ./config/chfcfg.yaml
+    environment: { DB_URI: mongodb://db/free5gc, GIN_MODE: release }
+    depends_on: [db, free5gc-nrf]
+    volumes:
+      - ./conf/chfcfg.yaml:/free5gc/config/chfcfg.yaml:ro
+      - ${FREE5GC_CERT_DIR:?}:/free5gc/cert
+    networks:
+      free5gc: { aliases: [chf.free5gc.org] }
+
+  oai-ext-dn:
+    container_name: oai-ext-dn
+    image: oaisoftwarealliance/trf-gen-cn5g:latest
+    privileged: true
+    init: true
+    environment:
+      EBPF_GW_SETUP: "yes"
+      EBPF_GW_N6_IP_ADDR: 192.168.72.135
+      GW_SGI_IP_ADDR: 10.100.200.135
+      GW_N3_IP_ADDR: 192.168.71.135
+      UE_IP_ADDRESS_POOL: 10.60.0.0/24
+      N6_UPF_IP_ADDR: 192.168.72.129
+      SGI_DEMO_OAI_ADDR: "${TB_GW_PUBLIC:-10.100.200.1}"
+    healthcheck:
+      test: ["CMD-SHELL", "ip r | grep -q 10.60.0"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      free5gc: { ipv4_address: 10.100.200.135 }
+      n3_net: { ipv4_address: 192.168.71.135 }
+      n6_net: { ipv4_address: 192.168.72.135 }
+
+networks:
+  free5gc:
+    name: free5gc
+    driver_opts: { com.docker.network.bridge.name: demo-free5gc }
+    ipam: { config: [{ subnet: 10.100.200.0/24, ip_range: 10.100.200.64/26, gateway: "${TB_GW_PUBLIC:-10.100.200.1}" }] }
+  n3_net:
+    name: demo-free5gc-n3-net
+    driver_opts: { com.docker.network.bridge.name: demo-n3 }
+    ipam: { config: [{ subnet: 192.168.71.128/26, gateway: "${TB_GW_N3:-192.168.71.129}" }] }
+  n6_net:
+    name: demo-free5gc-n6-net
+    driver_opts: { com.docker.network.bridge.name: demo-n6 }
+    ipam: { config: [{ subnet: 192.168.72.128/26, gateway: "${TB_GW_N6:-192.168.72.129}" }] }

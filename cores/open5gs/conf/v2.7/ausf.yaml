@@ -1,0 +1,13 @@
+logger:
+  level: info
+
+global:
+
+ausf:
+  sbi:
+    server:
+      - address: ausf.open5gs.org
+        port: 80
+    client:
+      nrf:
+        - uri: http://nrf.open5gs.org:80

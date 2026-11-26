@@ -1,0 +1,39 @@
+# UERANSIM gNB + one UE, attached to the networks created by compose.yaml.
+
+services:
+  gnb:
+    container_name: gnb
+    image: phinetech/ueransim:v3.2.6
+    privileged: true
+    init: true
+    command: nr-gnb -c /home/config-gnb.yaml
+    volumes: [./conf/gnb.yaml:/home/config-gnb.yaml:ro]
+    healthcheck:
+      test: ["CMD-SHELL", "ss -n -A sctp | grep -q 38412"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      public_net: { ipv4_address: 192.168.70.141 }
+      n3_net: { ipv4_address: 192.168.71.141 }
+
+  ue1:
+    container_name: ue1
+    image: phinetech/ueransim:v3.2.6
+    privileged: true
+    init: true
+    command: nr-ue -c /home/config-ue.yaml
+    volumes: [./conf/ue.yaml:/home/config-ue.yaml:ro]
+    depends_on:
+      gnb: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "ip link show uesimtun0"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      public_net: { ipv4_address: 192.168.70.142 }
+
+networks:
+  public_net: { name: demo-oai-public-net, external: true }
+  n3_net: { name: demo-oai-n3-net, external: true }

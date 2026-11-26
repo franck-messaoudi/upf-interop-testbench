@@ -1,0 +1,820 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# testbench - deploy a 5G core around the OAI UPF and run the test suites.
+#
+#   ./testbench                                        interactive menu (pick core, version, features, tests)
+#   ./testbench list                                   cores, versions, suites
+#   ./testbench up <core> [version] [options]          deploy core + UPF + gNB + UE
+#   ./testbench test [suite...]                        run suites on the running stack
+#   ./testbench down                                   remove the stack
+#   ./testbench run <core> [version] [options]         up + test + down
+#   ./testbench matrix [core...]                       run every version of each core
+#   ./testbench full-matrix [core[:version]...] [--deep]  every suite x every feature x every
+#                                                      core, version and datapath, one conclusion
+#   ./testbench ues <N>                                add UEs 2..N (OAI core only)
+#   ./testbench traffic [--per-ue-gnb] [args...]       Poisson multi-UE traffic (OAI core only)
+#
+# Options for up/run/matrix:
+#   --datapath DP      UPF datapath: ebpf (default) or simple-switch; full-matrix takes
+#                      a list (default: ebpf,simple-switch)
+#   --features LIST    UPF features to enable: qer,urr,bar,mar,fr,eth (default: none)
+#   --upf-image IMG    UPF image under test (default: $UPF_IMAGE or oaisoftwarealliance/oai-upf:develop)
+#   --keep             (run) leave the stack up afterwards
+#
+# Suites for test (default: interop + features + datapath, plus oai on the OAI core):
+#   interop   PFCP, connection, throughput          any core
+#   features  QER, URR/BAR/MAR, Framed Routing, Ethernet PDU: UPF side, traffic, and
+#             whether the core installs the rules (else "not provided")    any core
+#   datapath  internals of the deployed datapath: tests/datapath/<datapath>/ (eBPF
+#             maps and tc; simple-switch tun0 and routes)                 any core
+#   multi-ue  several UEs (after ./testbench ues N) any core with N UEs
+#   deep-inspect  every UPF interaction, checked on N4/N3 + eBPF maps + traffic,
+#             with a timeline report. On request only: disruptive (restarts UE, UPF)
+#   oai       session lifecycle, NWDAF                                   OAI core
+#   n4        PFCP/N4 scenarios, no core needed (needs pfcpkit)
+#   quality   clang-format + DCO on the UPF source (set UPF_SRC)
+#   <file>    any .robot file
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RUN_DIR="${ROOT}/.run"
+STATE="${RUN_DIR}/state"
+PROJECT=testbench
+FEATURES_ALL="qer urr bar mar fr eth"
+# UPF datapaths ("flavours"). Each has cores/<core>/compose.upf-<datapath>.yaml;
+# a new one (e.g. dpdk) is a new compose file per core plus an entry here.
+DATAPATHS="ebpf simple-switch"
+export COMPOSE_IGNORE_ORPHANS=1 RUN_DIR
+
+if [ -t 1 ]; then B=$'\033[1m' G=$'\033[32m' Y=$'\033[33m' R=$'\033[31m' C=$'\033[36m' D=$'\033[2m' N=$'\033[0m'; else B= G= Y= R= C= D= N=; fi
+say()  { printf '%s==>%s %s\n' "$B" "$N" "$*"; }
+warn() { printf '%swarning:%s %s\n' "$Y" "$N" "$*" >&2; }
+die()  { printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+usage() { awk 'NR < 4 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"; }
+
+# --- cores -------------------------------------------------------------------
+
+cores() { for d in "${ROOT}"/cores/*/core.env; do basename "$(dirname "$d")"; done; }
+
+load_core() {   # load_core <core> [version] -> CORE VERSION CORE_DIR + core.env
+  CORE=$1
+  CORE_DIR="${ROOT}/cores/${CORE}"
+  [ -f "${CORE_DIR}/core.env" ] || die "unknown core '${CORE}'. Try: $(cores | tr '\n' ' ')"
+  unset -f prepare before_ran 2>/dev/null || true
+  PROVIDES=${FEATURES_ALL}
+  # shellcheck source=/dev/null
+  source "${CORE_DIR}/core.env"
+  VERSION=${2:-${VERSIONS##* }}
+  [[ " ${VERSIONS} " == *" ${VERSION} "* ]] || warn "${CORE} ${VERSION} is not in the supported list (${VERSIONS})"
+  use_version "${VERSION}"
+}
+
+compose() { ( cd "${CORE_DIR}" && docker compose -p "${PROJECT}" "$@" ); }
+
+# A stack that does not come up: keep every container's log and state in
+# results/ (the stack is removed right after), then exit 3 so `matrix` can
+# tell a deploy failure from a test failure.
+deploy_failed() {
+  local dir c; dir="${ROOT}/results/$(date +%Y%m%d_%H%M%S)_${CORE}-${VERSION}-${DATAPATH:-ebpf}_deploy-failed"
+  mkdir -p "${dir}"
+  docker ps -a --filter "label=com.docker.compose.project=${PROJECT}" \
+    --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}' | tee "${dir}/containers.txt"
+  for c in $(docker ps -a --filter "label=com.docker.compose.project=${PROJECT}" --format '{{.Names}}'); do
+    docker logs "$c" > "${dir}/$c.log" 2>&1 || true
+  done
+  printf '%serror:%s %s\n' "$R" "$N" "$1" >&2
+  say "Container logs saved in ${dir}"
+  [ -n "${TB_MATRIX_DIR:-}" ] && echo "${dir}" > "${TB_MATRIX_DIR}/last_out"
+  exit 3
+}
+
+# --- features ----------------------------------------------------------------
+
+parse_features() {   # "qer,urr" -> FEAT_QER=yes FEAT_URR=yes, others no
+  local f list=" ${1//,/ } "
+  for f in ${list}; do [[ " ${FEATURES_ALL} " == *" $f "* ]] || die "unknown feature '$f' (valid: ${FEATURES_ALL})"; done
+  for f in ${FEATURES_ALL}; do
+    local v=no; [[ "${list}" == *" $f "* ]] && v=yes
+    printf -v "FEAT_${f^^}" '%s' "$v"
+  done
+  FEATURES=${1}
+}
+
+feat() { local v="FEAT_${1^^}"; [ "${!v:-no}" = yes ]; }
+provides() { [[ " ${PROVIDES} " == *" $1 "* ]]; }   # the loaded core can deploy feature $1
+datapath_provides() {   # datapath_provides <datapath> <feature>
+  case $1 in
+    # The simple-switch code has no Ethernet PDU sessions, and it ignores the
+    # SMF's Create BAR / Create MAR ("BPF only" in pfcp_switch.cpp).
+    simple-switch) [[ " eth bar mar " != *" $2 "* ]] ;;
+    *) true ;;
+  esac
+}
+check_datapath() { [[ " ${DATAPATHS} " == *" $1 "* ]] || die "unknown datapath '$1' (valid: ${DATAPATHS})"; }
+
+write_upf_config() {   # copy the core's UPF config to .run/ and set the enable_* flags
+  export UPF_CONFIG="${RUN_DIR}/upf.yaml"
+  cp "${CORE_DIR}/${UPF_CONFIG_SRC}" "${UPF_CONFIG}"
+  local key f
+  for f in qer:enable_qos urr:enable_urr bar:enable_bar mar:enable_mar fr:enable_fr eth:enable_eth_pdu; do
+    key=${f#*:}
+    sed -i -E "s/^([[:space:]]*${key}:[[:space:]]*)(yes|no)/\1$(feat "${f%%:*}" && echo yes || echo no)/" "${UPF_CONFIG}"
+  done
+  sed -i -E "s/^([[:space:]]*enable_bpf_datapath:[[:space:]]*)(yes|no)/\1$([ "${DATAPATH}" = ebpf ] && echo yes || echo no)/" "${UPF_CONFIG}"
+  # simple-switch builds tun0 from the first DNN: list the IP ones first.
+  [ "${DATAPATH}" = ebpf ] || python3 -I "${ROOT}/tools/dnn_ip_first.py" "${UPF_CONFIG}"
+}
+
+# --- up / down ---------------------------------------------------------------
+
+stack_running() { [ -n "$(docker ps -q --filter "label=com.docker.compose.project=${PROJECT}")" ]; }
+
+cmd_up() {
+  local core="" version="" features=""
+  DATAPATH=${UPF_DATAPATH:-ebpf}
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --features)  features=${2:?}; shift 2 ;;
+      --datapath)  DATAPATH=${2:?}; shift 2 ;;
+      --upf-image) export UPF_IMAGE=${2:?}; shift 2 ;;
+      -*) die "unknown option $1" ;;
+      *) if [ -z "${core}" ]; then core=$1; else version=$1; fi; shift ;;
+    esac
+  done
+  [ -n "${core}" ] || die "usage: ./testbench up <core> [version] [--features LIST]"
+  stack_running && die "a testbench stack is already running - ./testbench down first"
+  command -v docker >/dev/null || die "docker is not installed"
+
+  check_datapath "${DATAPATH}"
+  load_core "${core}" "${version}"
+  [ -f "${CORE_DIR}/compose.upf-${DATAPATH}.yaml" ] || die "no ${DATAPATH} UPF for ${CORE} (cores/${CORE}/compose.upf-${DATAPATH}.yaml)"
+  parse_features "${features}"   # validates the names
+  # Features the core or the datapath cannot provide are left out of the
+  # stack; their tests are reported as "not provided by <core | datapath>".
+  local f kept="" not_provided="" why=""
+  for f in ${features//,/ }; do
+    if ! provides "$f"; then
+      not_provided+="${not_provided:+,}$f"; why+="${f}=${CORE} ${VERSION};"
+      warn "${CORE} does not provide $f - its tests will be reported as not provided"
+    elif ! datapath_provides "${DATAPATH}" "$f"; then
+      not_provided+="${not_provided:+,}$f"; why+="${f}=the ${DATAPATH} datapath;"
+      warn "the ${DATAPATH} datapath does not provide $f - its tests will be reported as not provided"
+    else
+      kept+="${kept:+,}$f"
+    fi
+  done
+  features=${kept}
+  parse_features "${features}"
+  mkdir -p "${RUN_DIR}"
+  write_upf_config
+  if declare -F prepare >/dev/null; then prepare; fi
+
+  # The simple-switch UPF takes the bridge-gateway addresses the eBPF UPF has
+  # on the host: move the gateways away (SIMPLE_SWITCH_GATEWAYS in core.env).
+  if [ "${DATAPATH}" != ebpf ]; then
+    local g; for g in ${SIMPLE_SWITCH_GATEWAYS:-}; do export "${g?}"; done
+  fi
+  local files=(-f compose.yaml -f "compose.upf-${DATAPATH}.yaml") nwdaf=no
+  if feat urr && [ -f "${CORE_DIR}/compose.nwdaf.yaml" ]; then
+    if [ -n "${NWDAF_DIR:-}" ]; then files+=(-f compose.nwdaf.yaml); nwdaf=yes
+    else warn "urr selected but NWDAF_DIR is not set: deploying without NWDAF, the NWDAF suite will be skipped"; fi
+  fi
+
+  say "Starting ${CORE} ${VERSION} + OAI UPF (${UPF_IMAGE:-oaisoftwarealliance/oai-upf:develop}, ${DATAPATH} datapath), features: ${features:-none}"
+  compose "${files[@]}" up -d --wait --wait-timeout 300 || deploy_failed "core did not become ready"
+
+  # Core hook between the core and the RAN, e.g. subscriber data that must be
+  # in place before the UE attaches.
+  if declare -F before_ran >/dev/null; then before_ran || deploy_failed "core setup before the RAN failed"; fi
+
+  if feat eth; then
+    say "Starting OAI rfsim gNB + Ethernet UE"
+    compose -f compose.rfsim.yaml up -d --wait --wait-timeout 180 oai-gnb oai-nr-ue-eth || deploy_failed "rfsim RAN did not become ready"
+    sleep 20   # registration + Ethernet PDU session
+  else
+    say "Starting gNB + UE"
+    compose -f compose.ran.yaml up -d --wait --wait-timeout 180 || deploy_failed "gNB/UE did not become ready"
+  fi
+  [ "${nwdaf}" = yes ] && { say "Letting NWDAF collect AMF/SMF events (30s)"; sleep 30; }
+
+  cat > "${STATE}" <<EOF
+CORE=${CORE}
+VERSION=${VERSION}
+FEATURES=${features}
+DATAPATH=${DATAPATH}
+NOT_PROVIDED=${not_provided}
+NOT_PROVIDED_WHY=$(printf '%q' "${why}")
+NWDAF=${nwdaf}
+NUM_UES=1
+UPF_IMAGE=${UPF_IMAGE:-}
+EOF
+  say "${G}Stack ready${N}: ${CORE} ${VERSION}, ${DATAPATH} datapath. Next: ./testbench test"
+}
+
+cmd_down() {
+  say "Removing the testbench stack"
+  local ids; ids=$(docker ps -aq --filter "label=com.docker.compose.project=${PROJECT}")
+  [ -n "${ids}" ] && docker rm -f ${ids} >/dev/null
+  docker network ls -q --filter "label=com.docker.compose.project=${PROJECT}" | xargs -r docker network rm >/dev/null
+  docker volume ls -q --filter "label=com.docker.compose.project=${PROJECT}" | xargs -r docker volume rm >/dev/null
+  rm -rf "${RUN_DIR}"
+}
+
+# --- test --------------------------------------------------------------------
+
+robot_suite() {   # robot_suite <name> <outdir> <files...>
+  local name=$1 out=$2; shift 2
+  local vars=(
+    --variable "PROVIDER:${CORE}"            --variable "CORE_VERSION:${VERSION}"
+    --variable "UPF_DATAPATH:${DATAPATH:-ebpf}"
+    --variable "UPF_CONTAINER:oai-upf"
+    --variable "AMF_CONTAINER:${AMF_CONTAINER}" --variable "SMF_CONTAINER:${SMF_CONTAINER}"
+    --variable "UE_CONTAINER:ue1"            --variable "GNB_CONTAINER:gnb"
+    --variable "DN_CONTAINER:oai-ext-dn"     --variable "UE_INTERFACE:uesimtun0"
+    --variable "NUM_UES:${NUM_UES:-1}"       --variable "ETH_E2E:$(feat eth && echo True || echo False)"
+  )
+  local f v; for f in ${FEATURES_ALL}; do
+    v=no; feat "$f" && v=yes; [[ ",${NOT_PROVIDED:-}," == *",$f,"* ]] && v=unsupported
+    vars+=(--variable "FEAT_${f^^}:$v")
+    if [ "$v" = unsupported ]; then   # who does not provide it: "<core> <version>" or "the <dp> datapath"
+      local w=";${NOT_PROVIDED_WHY:-}"; w=${w#*;"$f"=}; w=${w%%;*}
+      vars+=(--variable "FEAT_${f^^}_WHY:${w:-${CORE} ${VERSION}}")
+    fi
+  done
+  python3 -m robot --listener "${ROOT}/tests/resources/console_formatter.py" \
+    --exclude known-issue --name "${name}" --outputdir "${out}" "${vars[@]}" "$@"
+}
+
+cmd_test() {
+  [ -f "${STATE}" ] || die "no stack is up - ./testbench up <core> first (n4 and quality need no stack: see README)"
+  # shellcheck source=/dev/null
+  source "${STATE}"
+  load_core "${CORE}" "${VERSION}"
+  parse_features "${FEATURES}"
+  python3 -c 'import robot' 2>/dev/null || die "Robot Framework missing: pip install -r requirements.txt"
+
+  local suites=("$@")
+  if [ ${#suites[@]} -eq 0 ]; then
+    # interop needs the UERANSIM gNB/UE, which an eth stack (rfsim RAN) does not have.
+    suites=(); feat eth || suites+=(interop)
+    suites+=(features datapath); [ "${CORE}" = oai ] && suites+=(oai)
+    # shellcheck disable=SC2206   # full-matrix --deep adds deep-inspect
+    suites+=(${TB_EXTRA_SUITES:-})
+  fi
+
+  DATAPATH=${DATAPATH:-ebpf}
+  local out="${ROOT}/results/$(date +%Y%m%d_%H%M%S)_${CORE}-${VERSION}-${DATAPATH}" rc=0 s
+  for s in "${suites[@]}"; do
+    case $s in
+      interop)  robot_suite "interop ${CORE} ${VERSION}" "${out}/interop" \
+                  "${ROOT}"/tests/interop/{pfcp,connection,throughput}_tests.robot || rc=1 ;;
+      multi-ue) robot_suite "multi-ue ${CORE} ${VERSION}" "${out}/multi-ue" "${ROOT}/tests/interop/multi_ue_tests.robot" || rc=1 ;;
+      deep-inspect)
+                if [ "${DATAPATH}" != ebpf ]; then
+                  warn "deep-inspect reads the eBPF maps: not run on the ${DATAPATH} datapath"; continue
+                fi
+                robot_suite "deep-inspect ${CORE} ${VERSION}" "${out}/deep-inspect" \
+                  "${ROOT}/tests/deep_inspect/deep_inspect_tests.robot" || rc=1 ;;
+      datapath) robot_suite "datapath ${DATAPATH} ${CORE} ${VERSION}" "${out}/datapath" \
+                  "${ROOT}/tests/datapath/${DATAPATH}" || rc=1 ;;
+      features) robot_suite "features ${CORE} ${VERSION}" "${out}/features" \
+                  "${ROOT}"/tests/features/{qos,framed_routing,feature,ethernet_pdu}_tests.robot || rc=1 ;;
+      oai)      [ "${CORE}" = oai ] || die "the oai suites need the OAI core"
+                local files=() f
+                for f in "${ROOT}"/tests/oai/*_tests.robot; do   # NWDAF needs its stack variant
+                  [[ "$f" == *nwdaf_tests.robot && "${NWDAF}" != yes ]] && continue
+                  files+=("$f")
+                done
+                local name="oai ${VERSION}"   # one file: keep its own suite name
+                [ ${#files[@]} -eq 1 ] && name=$(basename "${files[0]}" .robot | sed 's/_/ /g; s/\b./\u&/g')
+                robot_suite "${name}" "${out}/oai" "${files[@]}" || rc=1 ;;
+      n4|quality) die "'$s' needs no stack: run it with ./testbench $s" ;;
+      *.robot)  robot_suite "$(basename "$s" .robot)" "${out}/$(basename "$s" .robot)" "$s" || rc=1 ;;
+      *) die "unknown suite '$s' (interop, features, datapath, multi-ue, oai, deep-inspect, or a .robot file)" ;;
+    esac
+  done
+  python3 -I "${ROOT}/tools/summary.py" "${out}" || warn "could not build the run summary"
+  [ -n "${TB_MATRIX_DIR:-}" ] && echo "${out}" > "${TB_MATRIX_DIR}/last_out"
+  return ${rc}
+}
+
+cmd_n4() {
+  python3 -c 'import pfcpkit' 2>/dev/null || {
+    warn "the n4 suite needs pfcpkit (not public yet): cd tests/n4 && pip install -e '.[dev]'"
+    exit 77   # skipped, not failed
+  }
+  cd "${ROOT}/tests/n4" && exec ./run_scenarios.py "$@"
+}
+
+cmd_quality() {
+  [ -d "${UPF_SRC:-}" ] || die "set UPF_SRC to an oai-cn5g-upf checkout, e.g. UPF_SRC=../oai-cn5g-upf ./testbench quality"
+  python3 -m robot --name quality --outputdir "${ROOT}/results/$(date +%Y%m%d_%H%M%S)_quality" \
+    --variable "REPO:$(cd "${UPF_SRC}" && pwd)" "$@" "${ROOT}/tests/quality"
+}
+
+# --- run / matrix ------------------------------------------------------------
+
+cmd_run() {
+  local keep=no args=() a rc=0
+  for a in "$@"; do if [ "$a" = --keep ]; then keep=yes; else args+=("$a"); fi; done
+  stack_running && die "a testbench stack is already running - ./testbench down first"
+  # Subshells: a failing step must still reach the teardown below.
+  ( cmd_up "${args[@]}" ) && { ( cmd_test ) || rc=$?; } || rc=$?
+  [ "${keep}" = yes ] || cmd_down
+  return ${rc}
+}
+
+cmd_matrix() {
+  local opts=() list=() c v
+  while [ $# -gt 0 ]; do case $1 in --*) opts+=("$1" "${2:?}"); shift 2 ;; *) list+=("$1"); shift ;; esac; done
+  [ ${#list[@]} -gt 0 ] || mapfile -t list < <(cores)
+  mkdir -p "${ROOT}/results"
+  local summary="${ROOT}/results/matrix_$(date +%Y%m%d_%H%M%S).md"
+  printf '| core | version | result |\n|---|---|---|\n' > "${summary}"
+  for c in "${list[@]}"; do
+    load_core "$c"
+    for v in ${VERSIONS}; do
+      local r=PASS rc=0
+      ( cmd_run "$c" "$v" "${opts[@]}" ) || rc=$?
+      case ${rc} in 0) ;; 3) r="DEPLOY FAIL (core/RAN did not come up, logs saved)" ;; *) r=FAIL ;; esac
+      printf '| %s | %s | %s |\n' "$c" "$v" "$r" | tee -a "${summary}"
+    done
+  done
+  say "Matrix summary: ${summary}"
+}
+
+# Every suite, every feature, every core and version. Each version runs with
+# all features selected: what the core cannot deploy (eth outside OAI) or
+# never installs in the session (e.g. no URR rule from its SMF) is reported as
+# "not provided" in the conclusion. eth needs its own RAN, so a core that
+# provides it gets a second run with eth alone.
+cmd_full_matrix() {
+  local opts=() list=() c v set rc dir dp dps="ebpf,simple-switch"
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --deep) export TB_EXTRA_SUITES=deep-inspect; shift ;;
+      --datapath) dps=${2:?}; shift 2 ;;
+      --upf-image) export UPF_IMAGE=${2:?}; shift 2 ;;
+      --*) opts+=("$1" "${2:?}"); shift 2 ;;
+      *) list+=("$1"); shift ;;
+    esac
+  done
+  [[ " ${opts[*]} " == *" --features "* ]] && die "full-matrix selects every feature itself; drop --features"
+  [ ${#list[@]} -gt 0 ] || mapfile -t list < <(cores)
+  stack_running && die "a testbench stack is already running - ./testbench down first"
+  python3 -c 'import robot' 2>/dev/null || die "Robot Framework missing: pip install -r requirements.txt"
+  export TB_MATRIX_DIR="${ROOT}/results/full-matrix_$(date +%Y%m%d_%H%M%S)"
+  mkdir -p "${TB_MATRIX_DIR}"
+  for dp in ${dps//,/ }; do check_datapath "${dp}"; done
+  printf 'core\tversion\tdatapath\tfeatures\trc\tresults\n' > "${TB_MATRIX_DIR}/runs.tsv"
+  say "Full matrix: ${list[*]} x datapaths ${dps//,/ } - UPF ${UPF_IMAGE:-oaisoftwarealliance/oai-upf:develop}"
+  local item vers
+  for item in "${list[@]}"; do   # <core> or <core>:<version>
+    c=${item%%:*}
+    load_core "$c"
+    vers=${VERSIONS}; [[ "${item}" == *:* ]] && vers=${item#*:}
+    for v in ${vers}; do
+      for dp in ${dps//,/ }; do
+        # eth needs its own RAN: a second run with eth alone, where it can be deployed.
+        local sets=("${FEATURES_ALL// /,}")
+        if provides eth && datapath_provides "${dp}" eth; then
+          sets=("$(tr ' ' '\n' <<< "${FEATURES_ALL}" | grep -vx eth | paste -sd,)" eth)
+        fi
+        for set in "${sets[@]}"; do
+          say "${B}[full-matrix]${N} ${c} ${v} ${dp} - features ${set}"
+          rm -f "${TB_MATRIX_DIR}/last_out"; rc=0
+          ( cmd_run "$c" "$v" --datapath "${dp}" --features "${set}" "${opts[@]}" ) || rc=$?
+          dir=$(cat "${TB_MATRIX_DIR}/last_out" 2>/dev/null || true)
+          printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$c" "$v" "${dp}" "${set}" "${rc}" "${dir}" >> "${TB_MATRIX_DIR}/runs.tsv"
+        done
+      done
+    done
+  done
+  python3 -I "${ROOT}/tools/matrix_summary.py" "${TB_MATRIX_DIR}"
+}
+
+# --- multi-UE (OAI core) -----------------------------------------------------
+
+require_oai_stack() {
+  [ -f "${STATE}" ] || die "no stack is up - ./testbench up oai first"
+  # shellcheck source=/dev/null
+  source "${STATE}"
+  [ "${CORE}" = oai ] || die "multi-UE tooling is wired for the OAI core only"
+  load_core oai "${VERSION}"
+}
+
+cmd_ues() {
+  local n=${1:?usage: ./testbench ues <N>}
+  require_oai_stack
+  local dir="${RUN_DIR}/ues-shared" files=() k
+  python3 -I "${ROOT}/tools/gen_ues.py" "$n" "${dir}"
+  for k in $(seq 2 "$n"); do files+=(-f "${dir}/docker-compose-ue${k}.yaml"); done
+  [ ${#files[@]} -gt 0 ] && docker compose -p "${PROJECT}" --project-directory "${dir}" "${files[@]}" up -d --wait --wait-timeout 300
+  sed -i "s/^NUM_UES=.*/NUM_UES=${n}/" "${STATE}"
+  say "${n} UEs attached. Next: ./testbench test multi-ue"
+}
+
+cmd_traffic() {
+  require_oai_stack
+  local mode=shared args=() n=10
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --per-ue-gnb) mode=per-ue; shift ;;
+      -n|--num-ues) n=$2; args+=("$1" "$2"); shift 2 ;;
+      *) args+=("$1"); shift ;;
+    esac
+  done
+  local dir="${RUN_DIR}/ues-${mode}"
+  python3 -I "${ROOT}/tools/gen_ues.py" "$n" "${dir}" $([ "${mode}" = per-ue ] && echo --per-ue-gnb)
+  # The generator starts its own UEs (and gNBs in per-ue mode): free the names.
+  docker rm -f ue1 $([ "${mode}" = per-ue ] && echo gnb) >/dev/null 2>&1 || true
+  local out="${ROOT}/results/$(date +%Y%m%d_%H%M%S)_traffic-${mode}"
+  mkdir -p "${out}"
+  python3 -I "${ROOT}/tools/multi_ue_traffic.py" --compose-dir "${dir}" --results-dir "${out}" \
+    --gnb-mode "${mode}" "${args[@]}" 2>&1 | tee "${out}/traffic.log"
+}
+
+# --- list --------------------------------------------------------------------
+
+cmd_list() {
+  printf '%sCores%s (cores/<core>/core.env)\n' "$B" "$N"
+  local c; for c in $(cores); do ( load_core "$c" >/dev/null 2>&1; printf '  %-8s %s\n           %s\n           features: %s\n' "$c" "${DESCRIPTION}" "${VERSIONS}" "${PROVIDES}" ); done
+  printf '\n%sSuites%s\n' "$B" "$N"
+  printf '  %-9s %s\n' interop "$(cd "${ROOT}/tests/interop" && ls {pfcp,connection,throughput}_tests.robot | tr '\n' ' ')" \
+                   multi-ue "multi_ue_tests.robot" \
+                   deep-inspect "deep_inspect_tests.robot (on request only)" \
+                   features "$(cd "${ROOT}/tests/features" && ls *.robot | tr '\n' ' ')" \
+                   datapath "$(cd "${ROOT}/tests/datapath" && ls -d */ | tr -d / | tr '\n' ' ')(tests/datapath/<datapath>/)" \
+                   oai "$(cd "${ROOT}/tests/oai" && ls *.robot | tr '\n' ' ')" \
+                   n4 "$(ls "${ROOT}"/tests/n4/upf_test/scenarios/[0-9]*.py | wc -l) PFCP scenarios (pfcpkit)" \
+                   quality "code_quality_tests.robot"
+  printf '\n%sFeatures%s  %s\n' "$B" "$N" "${FEATURES_ALL}"
+  printf '%sDatapaths%s %s (simple-switch: no eth, bar, mar)\n' "$B" "$N" "${DATAPATHS}"
+  if [ -f "${STATE}" ]; then printf '\n%sRunning%s   %s\n' "$B" "$N" "$(tr '\n' ' ' < "${STATE}")"; fi
+}
+
+# --- interactive menu (./testbench with no arguments) ------------------------
+# Every entry calls the cmd_* functions above, in a subshell so a failing step
+# (die) returns to the menu instead of leaving it.
+
+FEATURE_INFO=(
+  "qer:QoS enforcement (QER)"
+  "urr:Usage reporting (URR) - adds NWDAF on the OAI core when NWDAF_DIR is set"
+  "bar:Buffering action (BAR)"
+  "mar:Multi-access (MAR)"
+  "fr:Framed routing"
+  "eth:Ethernet PDU sessions - rfsim gNB + Ethernet UE"
+)
+
+pause() { echo; read -r -p "Press Enter to continue..." _ || true; }
+
+ask_yn() {   # ask_yn <question> <y|n default>
+  local a hint="[y/N]"; [ "$2" = y ] && hint="[Y/n]"
+  read -r -p "  $1 ${hint} " a || return 1
+  a=${a:-$2}; [[ "$a" == [yY]* ]]
+}
+
+banner() {
+  printf '%s' "$C"
+  cat <<'EOF'
+╔═══════════════════════════════════════════════════════════════════════╗
+║            OAI-UPF Interoperability Testbench - Multi-Core            ║
+║                                                                       ║
+║   Testing N4/PFCP Interface Robustness with Multiple Core Networks    ║
+╚═══════════════════════════════════════════════════════════════════════╝
+EOF
+  printf '%s' "$N"
+  printf '  %sUPF image:%s %s\n' "$B" "$N" "${UPF_IMAGE:-oaisoftwarealliance/oai-upf:develop}"
+  if [ -f "${STATE}" ]; then
+    # shellcheck source=/dev/null
+    ( source "${STATE}"; printf '  %sRunning stack:%s %s %s, %s datapath, features: %s, UEs: %s\n' \
+        "$Y" "$N" "${CORE}" "${VERSION}" "${DATAPATH:-ebpf}" "${FEATURES:-none}" "${NUM_UES:-1}" )
+  fi
+  echo
+}
+
+show_menu() {
+  clear 2>/dev/null || true
+  banner
+  printf '%sSelect Test Option:%s\n\n' "$C" "$N"
+  printf '  %sCore + OAI UPF (deploy, test, tear down):%s\n' "$G" "$N"
+  echo "    1) OAI-CN5G  + OAI-UPF (single UE, interop + OAI suites)"
+  echo "    2) Open5GS   + OAI-UPF (select version)"
+  echo "    3) free5gc   + OAI-UPF (select version)"
+  echo
+  printf '  %sMulti-UE Tests (OAI only) -- shared gNB:%s\n' "$G" "$N"
+  echo "    m) Multi-UE Poisson Traffic Test (configure UEs)"
+  echo "    q) Quick Multi-UE Test  (5 UEs, 60s)"
+  echo "    s) Stress Multi-UE Test (100 UEs, 300s)"
+  echo "    u) Multi-UE Robot suite (N UEs attached, multi_ue_tests.robot)"
+  echo
+  printf '  %sMulti-UE Tests (OAI only) -- one gNB per UE:%s\n' "$G" "$N"
+  echo "    p) Multi-UE Poisson Traffic Test (configure UEs)"
+  echo "    x) Quick Multi-UE Test  (5 UEs, 60s)"
+  echo "    z) Stress Multi-UE Test (100 UEs, 300s)"
+  echo
+  printf '  %sBatch Tests:%s\n' "$G" "$N"
+  echo "    4) Test ALL Open5GS versions"
+  echo "    5) Test ALL free5gc versions"
+  echo "    6) Run FULL interoperability matrix (all cores, all versions)"
+  echo "    f) FULL test matrix: every suite x every feature x all cores, versions and datapaths"
+  echo
+  printf '  %sDeep inspection (on request, disruptive):%s\n' "$G" "$N"
+  echo "    d) deep-inspect: every UPF interaction on N4/N3 + eBPF maps, timeline report"
+  echo
+  printf '  %sNo core needed:%s\n' "$G" "$N"
+  echo "    n) N4/PFCP conformance scenarios (pfcpkit)"
+  echo "    c) Code-quality checks (clang-format + signed commits)"
+  echo
+  printf '  %sUtilities:%s\n' "$G" "$N"
+  echo "    t) Run suites on the running stack"
+  echo "    i) Change the UPF image under test"
+  echo "    7) List cores, versions, suites"
+  echo "    8) View last test results"
+  echo "    9) Clean up the deployment"
+  echo
+  echo "    0) Exit"
+  echo
+}
+
+result() {   # result <rc>
+  case $1 in
+    0)  printf '\n%s%s==> PASSED%s\n' "$B" "$G" "$N" ;;
+    77) printf '\n%s%s==> SKIPPED%s\n' "$B" "$Y" "$N" ;;
+    *)  printf '\n%s%s==> FAILED (exit %s)%s\n' "$B" "$R" "$1" "$N" ;;
+  esac
+}
+
+menu_do() { local rc=0; ( "$@" ) || rc=$?; result ${rc}; }
+
+menu_free_stack() {   # a new deployment needs the previous stack gone
+  stack_running || [ -f "${STATE}" ] || return 0
+  warn "a testbench stack is already up"
+  if ask_yn "Remove it first?" y; then cmd_down; else return 1; fi
+}
+
+pick_version() {   # pick_version <core> -> PICKED
+  local vs sel i=1 v
+  # shellcheck source=/dev/null
+  read -r -a vs <<< "$(source "${ROOT}/cores/$1/core.env"; echo "${VERSIONS}")"
+  if [ ${#vs[@]} -eq 1 ]; then PICKED=${vs[0]}; return 0; fi
+  printf '\n%sSelect %s version:%s\n' "$C" "$1" "$N"
+  for v in "${vs[@]}"; do printf '  %2d) %s\n' $i "$v"; i=$((i + 1)); done
+  printf '   0) Back\n\n'
+  read -r -p "Enter selection [default ${#vs[@]} = ${vs[-1]}]: " sel || return 1
+  sel=${sel:-${#vs[@]}}
+  if [[ "${sel}" =~ ^[0-9]+$ ]] && [ "${sel}" -ge 1 ] && [ "${sel}" -le ${#vs[@]} ]; then
+    PICKED=${vs[sel - 1]}
+  else
+    return 1
+  fi
+}
+
+pick_features() {   # pick_features <core|any> -> PICKED_FEATURES ("qer,urr" or "")
+  local scope=$1 keys=() i e key sel tok bad picked
+  for e in "${FEATURE_INFO[@]}"; do keys+=("${e%%:*}"); done
+  # eth needs the OAI core; elsewhere it is accepted and reported as not provided.
+  allowed() { [ "${scope}" = oai ] || [ "$1" != eth ]; }
+  printf '\n  %sUPF features%s\n\n' "$C" "$N"
+  for i in "${!keys[@]}"; do
+    key=${keys[i]}; e=${FEATURE_INFO[i]#*:}
+    if allowed "${key}"; then printf '    %d) %-4s %s\n' $((i + 1)) "${key}" "${e}"
+    else printf '    %d) %-4s %s %s(OAI core only: reported as not provided)%s\n' $((i + 1)) "${key}" "${e}" "$D" "$N"; fi
+  done
+  echo
+  while true; do
+    read -r -p "  Features (e.g. \"1 3\" or \"qer,bar\", a = all, Enter = none): " sel || return 1
+    picked=" " bad=""
+    [[ "${sel}" == [aA] ]] && sel="${keys[*]}"
+    for tok in ${sel//,/ }; do
+      key=""
+      if [[ "${tok}" =~ ^[1-9]$ ]] && [ "${tok}" -le ${#keys[@]} ]; then key=${keys[tok - 1]}
+      elif [[ " ${keys[*]} " == *" ${tok,,} "* ]]; then key=${tok,,}; fi
+      if [ -z "${key}" ]; then bad+=" ${tok}"
+      else [[ "${picked}" == *" ${key} "* ]] || picked+="${key} "; fi
+    done
+    [ -z "${bad}" ] && break
+    warn "not valid here:${bad} - try again"
+  done
+  picked=${picked# }; picked=${picked% }
+  PICKED_FEATURES=${picked// /,}
+  printf '  %s==> Features: %s%s\n' "$G" "${PICKED_FEATURES:-none}" "$N"
+}
+
+pick_datapath() {   # pick_datapath [both] -> PICKED_DATAPATH ("ebpf", "simple-switch" or, with both, "ebpf,simple-switch")
+  local sel dps=(${DATAPATHS}) i
+  printf '\n  %sUPF datapath%s\n\n' "$C" "$N"
+  for i in "${!dps[@]}"; do printf '    %d) %s\n' $((i + 1)) "${dps[i]}"; done
+  [ "${1:-}" = both ] && printf '    a) all of them\n'
+  echo
+  while true; do
+    read -r -p "  Datapath [1 = ${dps[0]}]: " sel || return 1
+    sel=${sel:-1}
+    if [[ "${sel}" =~ ^[0-9]+$ ]] && [ "${sel}" -ge 1 ] && [ "${sel}" -le ${#dps[@]} ]; then
+      PICKED_DATAPATH=${dps[sel - 1]}; break
+    elif [ "${1:-}" = both ] && [[ "${sel}" == [aA] ]]; then
+      PICKED_DATAPATH=${DATAPATHS// /,}; break
+    fi
+    warn "not valid: ${sel} - try again"
+  done
+  printf '  %s==> Datapath: %s%s\n' "$G" "${PICKED_DATAPATH//,/ + }" "$N"
+}
+
+menu_single() {   # menu_single <core>
+  local core=$1 args
+  pick_version "${core}" || return 0
+  pick_datapath || return 0
+  pick_features "${core}" || return 0
+  menu_free_stack || return 0
+  args=("${core}" "${PICKED}" --datapath "${PICKED_DATAPATH}")
+  [ -n "${PICKED_FEATURES}" ] && args+=(--features "${PICKED_FEATURES}")
+  ask_yn "Leave the stack up afterwards (inspect it, run more suites)?" n && args+=(--keep)
+  menu_do cmd_run "${args[@]}"
+}
+
+menu_batch() {   # menu_batch [core...]
+  local opts=()
+  pick_datapath || return 0
+  pick_features any || return 0
+  menu_free_stack || return 0
+  opts=(--datapath "${PICKED_DATAPATH}")
+  [ -n "${PICKED_FEATURES}" ] && opts+=(--features "${PICKED_FEATURES}")
+  menu_do cmd_matrix "${opts[@]}" "$@"
+}
+
+num_or() {   # num_or <value> <default> -> value if numeric, else default
+  if [[ "$1" =~ ^[0-9]+([.][0-9]+)?$ ]]; then echo "$1"; else echo "$2"; fi
+}
+
+menu_traffic() {   # menu_traffic <shared|per-ue> [n duration rate]
+  local mode=$1 n=${2:-} d=${3:-} rate=${4:-} flag=() rc=0
+  if [ -z "${n}" ]; then
+    printf '\n%sMulti-UE Poisson Traffic Test Configuration (%s gNB)%s\n' "$C" "${mode}" "$N"
+    read -r -p "Number of UEs (1-100, default 10): " n || return 0
+    read -r -p "Test duration in seconds (default 120): " d || return 0
+    read -r -p "Arrival rate λ (UEs/second, default 0.5): " rate || return 0
+    n=$(num_or "${n}" 10); d=$(num_or "${d}" 120); rate=$(num_or "${rate}" 0.5)
+  fi
+  menu_free_stack || return 0
+  [ "${mode}" = per-ue ] && flag=(--per-ue-gnb)
+  say "Multi-UE traffic: ${n} UEs, ${d}s, λ=${rate}/s, ${mode} gNB"
+  ( cmd_up oai ) && { ( cmd_traffic "${flag[@]}" -n "${n}" -d "${d}" --arrival-rate "${rate}" ) || rc=$?; } || rc=$?
+  cmd_down
+  result ${rc}
+}
+
+menu_multi_ue_robot() {
+  local n rc=0
+  read -r -p "Number of UEs (2-100, default 5): " n || return 0
+  n=$(num_or "${n}" 5)
+  menu_free_stack || return 0
+  ( cmd_up oai ) && ( cmd_ues "${n}" ) && { ( cmd_test multi-ue ) || rc=$?; } || rc=$?
+  ask_yn "Leave the stack up afterwards?" n || cmd_down
+  result ${rc}
+}
+
+menu_deep_inspect() {
+  local core rc=0 args
+  if [ -f "${STATE}" ]; then
+    # shellcheck source=/dev/null
+    ( source "${STATE}"; printf '  Running stack: %s %s, features: %s\n' "${CORE}" "${VERSION}" "${FEATURES:-none}" )
+    if ask_yn "Run deep-inspect on it? (it releases sessions, restarts the UE and the UPF)" y; then
+      menu_do cmd_test deep-inspect
+      return 0
+    fi
+    menu_free_stack || return 0
+  fi
+  echo "  Core: 1) oai  2) open5gs  3) free5gc"
+  read -r -p "  Core [1]: " core || return 0
+  case ${core:-1} in 1) core=oai ;; 2) core=open5gs ;; 3) core=free5gc ;; *) warn "invalid core"; return 0 ;; esac
+  pick_version "${core}" || return 0
+  pick_features "${core}" || return 0
+  args=("${core}" "${PICKED}")
+  [ -n "${PICKED_FEATURES}" ] && args+=(--features "${PICKED_FEATURES}")
+  ( cmd_up "${args[@]}" ) && { ( cmd_test deep-inspect ) || rc=$?; } || rc=$?
+  ask_yn "Leave the stack up afterwards?" n || cmd_down
+  result ${rc}
+}
+
+menu_quality() {
+  local src def=${UPF_SRC:-}
+  [ -n "${def}" ] || { [ -d "${ROOT}/../oai-cn5g-upf" ] && def=$(cd "${ROOT}/../oai-cn5g-upf" && pwd); }
+  read -r -p "oai-cn5g-upf checkout [${def:-none}]: " src || return 0
+  src=${src:-${def}}
+  [ -n "${src}" ] || { warn "no UPF source given"; return 0; }
+  UPF_SRC=${src}   # remembered for the rest of the session
+  menu_do cmd_quality
+}
+
+menu_test_running() {
+  local suites
+  [ -f "${STATE}" ] || { warn "no stack is up - deploy one with 1, 2 or 3 (answer y to leave it up)"; return 0; }
+  echo "  Suites: interop, multi-ue, oai, or a .robot file. Enter = default (interop, + oai on OAI)."
+  read -r -p "  Suites: " suites || return 0
+  # shellcheck disable=SC2086
+  menu_do cmd_test ${suites}
+}
+
+menu_image() {
+  local img
+  read -r -p "UPF image [${UPF_IMAGE:-oaisoftwarealliance/oai-upf:develop}]: " img || return 0
+  [ -n "${img}" ] && export UPF_IMAGE=${img}
+  say "UPF image under test: ${UPF_IMAGE:-oaisoftwarealliance/oai-upf:develop}"
+}
+
+menu_results() {
+  local d f stats total pass fail skip
+  [ -d "${ROOT}/results" ] || { warn "no results yet"; return 0; }
+  printf '\n%sLatest results%s (results/)\n\n' "$C" "$N"
+  while read -r d; do
+    if [ -d "${ROOT}/results/${d}" ]; then
+      printf '  %s%s%s\n' "$B" "${d}" "$N"
+      for f in "${ROOT}/results/${d}"/*/output.xml; do
+        [ -f "${f}" ] || continue
+        stats=$(grep -o '<stat [^>]*>All Tests' "${f}" | head -1)
+        pass=$(sed -E 's/.*pass="([0-9]+)".*/\1/' <<< "${stats}")
+        fail=$(sed -E 's/.*fail="([0-9]+)".*/\1/' <<< "${stats}")
+        skip=$(sed -E 's/.*skip="([0-9]+)".*/\1/' <<< "${stats}")
+        total="${G}${pass} pass${N}"
+        [ "${fail:-0}" != 0 ] && total+=", ${R}${fail} fail${N}"
+        [ "${skip:-0}" != 0 ] && total+=", ${Y}${skip} skip${N}"
+        printf '    %-10s %s   %s\n' "$(basename "$(dirname "${f}")")" "${total}" "$(sed "s/output.xml$/report.html/" <<< "${f#"${ROOT}"/}")"
+      done
+    else
+      printf '  %s%s%s\n' "$B" "${d}" "$N"
+      sed 's/^/    /' "${ROOT}/results/${d}"
+    fi
+  done < <(ls -1t "${ROOT}/results" | head -6)
+}
+
+menu_full_matrix() {
+  local opts=()
+  pick_datapath both || return 0
+  opts+=(--datapath "${PICKED_DATAPATH}")
+  printf '\n  Runs every core and version with all features selected, then prints which\n'
+  printf '  features each core and datapath does not provide. About 45 minutes per datapath.\n\n'
+  ask_yn "Also run deep-inspect on each (disruptive, much longer)?" n && opts+=(--deep)
+  ask_yn "Start the full matrix?" y || return 0
+  menu_free_stack || return 0
+  menu_do cmd_full_matrix "${opts[@]}"
+}
+
+cmd_menu() {
+  local choice
+  while true; do
+    show_menu
+    read -r -p "Enter selection: " choice || { echo; exit 0; }
+    echo
+    case ${choice} in
+      1) menu_single oai ;;
+      2) menu_single open5gs ;;
+      3) menu_single free5gc ;;
+      m) menu_traffic shared ;;
+      q) menu_traffic shared 5 60 0.5 ;;
+      s) menu_traffic shared 100 300 2.0 ;;
+      u) menu_multi_ue_robot ;;
+      p) menu_traffic per-ue ;;
+      x) menu_traffic per-ue 5 60 0.5 ;;
+      z) menu_traffic per-ue 100 300 2.0 ;;
+      4) menu_batch open5gs ;;
+      5) menu_batch free5gc ;;
+      6) menu_batch ;;
+      f) menu_full_matrix ;;
+      d) menu_deep_inspect ;;
+      n) menu_do cmd_n4 ;;
+      c) menu_quality ;;
+      t) menu_test_running ;;
+      i) menu_image ;;
+      7) menu_do cmd_list ;;
+      8) menu_results ;;
+      9) cmd_down; say "Cleaned up" ;;
+      0) exit 0 ;;
+      *) warn "invalid option '${choice}'"; sleep 1; continue ;;
+    esac
+    pause
+  done
+}
+
+if [ $# -eq 0 ]; then
+  if [ -t 0 ]; then cmd_menu; else usage; fi
+  exit
+fi
+
+cmd=$1; shift
+case ${cmd} in
+  menu) cmd_menu ;;
+  list) cmd_list ;;
+  up) cmd_up "$@" ;;
+  test) cmd_test "$@" ;;
+  down) cmd_down ;;
+  run) cmd_run "$@" ;;
+  matrix) cmd_matrix "$@" ;;
+  full-matrix) cmd_full_matrix "$@" ;;
+  ues) cmd_ues "$@" ;;
+  traffic) cmd_traffic "$@" ;;
+  n4) cmd_n4 "$@" ;;
+  quality) cmd_quality "$@" ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 1 ;;
+esac

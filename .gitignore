@@ -1,0 +1,10 @@
+# Runtime state written by ./testbench (UPF config copy, generated UEs, certs)
+.run/
+# Test reports
+results/
+
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.egg-info/

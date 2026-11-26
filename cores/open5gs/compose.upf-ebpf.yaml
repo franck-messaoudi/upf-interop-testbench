@@ -1,0 +1,28 @@
+# OAI UPF, eBPF/XDP datapath (open5gs core), used with compose.yaml:
+#   ./testbench up open5gs --datapath ebpf   (the default)
+# It runs in the host network namespace: XDP attaches to the host side of the
+# demo-* bridges and the datapath routes through the host FIB.
+
+services:
+  oai-upf:
+    container_name: oai-upf
+    image: ${UPF_IMAGE:-oaisoftwarealliance/oai-upf:develop}
+    volumes: ["${UPF_CONFIG:-./conf/upf.yaml}:/openair-upf/etc/config.yaml:ro"]
+    privileged: true
+    network_mode: host
+    extra_hosts: ["oai-ext-dn:192.168.72.135"]
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        # The UPF runs in the host netns: route the UE pool to the N6 gateway in
+        # the host FIB, which the eBPF bpf_fib_lookup() reads.
+        for i in $$(seq 1 30); do ip link show demo-n6 >/dev/null 2>&1 && break; sleep 1; done
+        while ip rule del from 10.45.0.0/24 lookup 200 2>/dev/null; do :; done
+        ip rule add from 10.45.0.0/24 lookup 200
+        # Framed Routing: the subnet behind the UE (tests/features/framed_routing_tests.robot)
+        # leaves N6 through the same table as the UE pool.
+        while ip rule del from 192.168.128.0/24 lookup 200 2>/dev/null; do :; done
+        ip rule add from 192.168.128.0/24 lookup 200
+        ip route replace default via 192.168.72.135 dev demo-n6 table 200
+        exec sh /openair-upf/bin/entrypoint.sh /openair-upf/bin/oai_upf -c /openair-upf/etc/config.yaml -o

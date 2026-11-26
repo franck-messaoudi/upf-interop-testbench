@@ -1,0 +1,39 @@
+# UERANSIM gNB + one UE, attached to the networks created by compose.yaml.
+
+services:
+  gnb:
+    container_name: gnb
+    image: phinetech/ueransim:v3.2.6
+    privileged: true
+    init: true
+    command: nr-gnb -c /UERANSIM/config/gnb.yaml
+    volumes: [./conf/gnb.yaml:/UERANSIM/config/gnb.yaml:ro]
+    healthcheck:
+      test: ["CMD-SHELL", "ss -n -A sctp | grep -q 38412"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      free5gc: { aliases: [gnb.ueransim.org] }
+      n3_net: { ipv4_address: 192.168.71.141 }
+
+  ue1:
+    container_name: ue1
+    image: phinetech/ueransim:v3.2.6
+    privileged: true
+    init: true
+    command: nr-ue -c /UERANSIM/config/ue.yaml
+    volumes: [./conf/ue.yaml:/UERANSIM/config/ue.yaml:ro]
+    depends_on:
+      gnb: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "ip link show uesimtun0"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      free5gc: { aliases: [ue1.ueransim.org] }
+
+networks:
+  free5gc: { name: free5gc, external: true }
+  n3_net: { name: demo-free5gc-n3-net, external: true }
