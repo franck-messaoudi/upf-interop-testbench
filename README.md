@@ -239,6 +239,7 @@ Run for the deployed datapath only; on the other datapath they would not apply.
 |---|---|---|---|
 | B5 [nwdaf_tests](tests/oai/nwdaf_tests.robot) | OAI-NWDAF-01…06 | containers · gateway · Analytics Info API · Events Subscription API · SBI collected AMF data · SMF data | `urr` + `NWDAF_DIR` |
 | B6 [session_lifecycle_tests](tests/oai/session_lifecycle_tests.robot) | OAI-LIFE-01…08 | association without decode errors · PDRs installed · modification accepted · no rejection causes · datapath stable (map checks: G3) | always |
+| B8 [usage_reporting_tests](tests/oai/usage_reporting_tests.robot) | 12 cases | UPF `enable_urr` + SMF `enable_usage_reporting` both on · eBPF: usage reporting started · time-based reports without traffic (TIMTH, PERIO) · VOLTH after downlink traffic · reported downlink volume matches the traffic · Usage Report IE on N4 (USAR, NTP Start/End Time, volume, duration); simple-switch: periodic reports; both: SMF installed a URR · UR-SEQN +1 · data plane works; with NWDAF: reports stored · UE_COMMUNICATION analytics show the volume | `urr` (the SMF gets `enable_usage_reporting: yes`) |
 
 **B7. Multi-UE Poisson traffic** (`./testbench traffic -n 20 -d 120 [--per-ue-gnb]`)
 drives [tools/multi_ue_traffic.py](tools/multi_ue_traffic.py): UEs arrive and

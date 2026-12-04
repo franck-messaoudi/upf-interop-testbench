@@ -233,6 +233,7 @@ robot_suite() {   # robot_suite <name> <outdir> <files...>
     --variable "UE_CONTAINER:ue1"            --variable "GNB_CONTAINER:gnb"
     --variable "DN_CONTAINER:oai-ext-dn"     --variable "UE_INTERFACE:uesimtun0"
     --variable "NUM_UES:${NUM_UES:-1}"       --variable "ETH_E2E:$(feat eth && echo True || echo False)"
+    --variable "NWDAF:${NWDAF:-no}"
   )
   local f v; for f in ${FEATURES_ALL}; do
     v=no; feat "$f" && v=yes; [[ ",${NOT_PROVIDED:-}," == *",$f,"* ]] && v=unsupported

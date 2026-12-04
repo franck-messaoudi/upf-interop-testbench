@@ -27,6 +27,8 @@ Resource          ../resources/common.resource
 ${PROVIDER}            oai
 # NWDAF NBI gateway (Kong proxy published on host :80). Overridden by the runner.
 ${GATEWAY_URL}         http://127.0.0.1
+# kong.yml routes match on this Host only: any other Host gets 404 "no Route matched"
+${GATEWAY_HOST}         oai-nwdaf-nbi-gateway
 ${DB_CONTAINER}        oai-nwdaf-database
 # Tutorial example payloads (oai-cn5g-nwdaf/cli/examples). Overridden by the runner.
 ${NWDAF_EXAMPLES}      %{NWDAF_DIR=../oai-cn5g-nwdaf}/cli/examples
@@ -63,12 +65,12 @@ Test Analytics Info API
     FOR    ${f}    IN    @{files}
         ${qs}=    Build Analytics Query    ${f}
         ${out}=    Set Variable    /tmp/nwdaf_analytics.out
-        ${res}=    Run Process    curl -s -o ${out} -w "%{http_code}" "${GATEWAY_URL}${ANALYTICS_PATH}?${qs}"
+        ${res}=    Run Process    curl -s -H "Host: ${GATEWAY_HOST}" -o ${out} -w "\%{http_code}" "${GATEWAY_URL}${ANALYTICS_PATH}?${qs}"
         ...    shell=True    timeout=30s
         ${valid}=    Run Keyword And Return Status    Should Be Valid Json    ${out}
         IF    '${res.stdout}' == '200' and ${valid}
             ${ok}=    Evaluate    ${ok} + 1
-            Log To Console    \n  analytics ${{ os.path.basename($f) }}: HTTP 200 OK
+            Log To Console    \n${SPACE * 2}analytics ${{ os.path.basename($f) }}: HTTP 200 OK
         ELSE
             Log    analytics ${f}: HTTP ${res.stdout} (json_ok=${valid})    WARN
         END
@@ -86,11 +88,11 @@ Test Events Subscription API
     ${ok}=    Set Variable    ${0}
     FOR    ${f}    IN    @{files}
         ${res}=    Run Process
-        ...    curl -s -o /tmp/nwdaf_sub.out -w "%{http_code}" -X POST -H "Content-Type: application/json" --data @${f} "${GATEWAY_URL}${SUBSCRIPTION_PATH}"
+        ...    curl -s -H "Host: ${GATEWAY_HOST}" -o /tmp/nwdaf_sub.out -w "\%{http_code}" -X POST -H "Content-Type: application/json" --data @${f} "${GATEWAY_URL}${SUBSCRIPTION_PATH}"
         ...    shell=True    timeout=30s
         IF    '${res.stdout}' == '201' or '${res.stdout}' == '200'
             ${ok}=    Evaluate    ${ok} + 1
-            Log To Console    \n  subscribe ${{ os.path.basename($f) }}: HTTP ${res.stdout}
+            Log To Console    \n${SPACE * 2}subscribe ${{ os.path.basename($f) }}: HTTP ${res.stdout}
         ELSE
             Log    subscribe ${f}: HTTP ${res.stdout}    WARN
         END
@@ -122,7 +124,7 @@ Verify SBI Collected SMF Data
 Http Code
     [Documentation]    Returns the HTTP status code for a GET (000 if unreachable).
     [Arguments]    ${url}
-    ${r}=    Run Process    curl -s -o /dev/null -w "%{http_code}" "${url}"    shell=True    timeout=20s
+    ${r}=    Run Process    curl -s -H "Host: ${GATEWAY_HOST}" -o /dev/null -w "\%{http_code}" "${url}"    shell=True    timeout=20s
     RETURN    ${r.stdout.strip()}
 
 Build Analytics Query

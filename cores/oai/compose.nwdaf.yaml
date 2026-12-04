@@ -33,7 +33,7 @@ services:
 
   oai-nwdaf-nbi-analytics:
     container_name: oai-nwdaf-nbi-analytics
-    image: oai-nwdaf-nbi-analytics:latest
+    image: oai-nwdaf-nbi-analytics:${NWDAF_TAG:-latest}
     environment:
       ENGINE_URI: http://192.168.74.155:8080
       ENGINE_NUM_OF_UE_ROUTE: /network_performance/num_of_ue
@@ -47,7 +47,7 @@ services:
 
   oai-nwdaf-nbi-events:
     container_name: oai-nwdaf-nbi-events
-    image: oai-nwdaf-nbi-events:latest
+    image: oai-nwdaf-nbi-events:${NWDAF_TAG:-latest}
     environment:
       ENGINE_URI: http://192.168.74.155:8080
       ENGINE_ADS_URI: http://192.168.74.157:8080
@@ -63,7 +63,7 @@ services:
 
   oai-nwdaf-nbi-ml:
     container_name: oai-nwdaf-nbi-ml
-    image: oai-nwdaf-nbi-ml:latest
+    image: oai-nwdaf-nbi-ml:${NWDAF_TAG:-latest}
     environment: { SERVER_ADDR: 0.0.0.0:8080 }
     healthcheck: *listen-8080
     networks:
@@ -71,7 +71,7 @@ services:
 
   oai-nwdaf-engine:
     container_name: oai-nwdaf-engine
-    image: oai-nwdaf-engine:latest
+    image: oai-nwdaf-engine:${NWDAF_TAG:-latest}
     environment:
       <<: *mongo
       ENGINE_NUM_OF_UE_ROUTE: /network_performance/num_of_ue
@@ -86,7 +86,7 @@ services:
 
   oai-nwdaf-engine-ads:
     container_name: oai-nwdaf-engine-ads
-    image: oai-nwdaf-engine-ads:latest
+    image: oai-nwdaf-engine-ads:${NWDAF_TAG:-latest}
     environment:
       <<: *mongo
       ENGINE_UNEXPECTED_LARGE_RATE_FLOW_ROUTE: /abnormal_behaviour/unexpected_large_rate_flow
@@ -113,7 +113,7 @@ services:
 
   oai-nwdaf-sbi:
     container_name: oai-nwdaf-sbi
-    image: oai-nwdaf-sbi:latest
+    image: oai-nwdaf-sbi:${NWDAF_TAG:-latest}
     environment:
       <<: *mongo
       AMF_IP_ADDR: http://192.168.70.132:8080
@@ -125,7 +125,8 @@ services:
       AMF_NOTIFICATION_FORWARD_ROUTE: /sbi/notification/amf
       SMF_IP_ADDR: http://192.168.70.133:8080
       SMF_HTTP_VERSION: "2"
-      SMF_SUBSCR_ROUTE: /nsmf_event-exposure/v1
+      # NWDAF develop default; the OAI SMF serves /nsmf-event-exposure/v1 (TS 29.508)
+      SMF_SUBSCR_ROUTE: ${NWDAF_SMF_SUBSCR_ROUTE:-/nsmf_event-exposure/v1}
       SMF_API_ROUTE: /test/smf
       SMF_NOTIFY_CORRELATION_ID: string
       SMF_NOTIFICATION_ID: "2"

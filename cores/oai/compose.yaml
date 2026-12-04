@@ -64,8 +64,9 @@ services:
 
   oai-smf:
     container_name: oai-smf
-    image: oaisoftwarealliance/oai-smf:${OAI_CN_TAG:-develop}
-    volumes: [./conf/config.yaml:/openair-smf/etc/config.yaml:ro]
+    image: ${SMF_IMAGE:-oaisoftwarealliance/oai-smf:${OAI_CN_TAG:-develop}}
+    # ${SMF_CONFIG}: conf/config.yaml with enable_usage_reporting set (prepare in core.env)
+    volumes: ["${SMF_CONFIG:-./conf/config.yaml}:/openair-smf/etc/config.yaml:ro"]
     depends_on: [oai-nrf]
     extra_hosts: ["oai-upf:192.168.70.129"]
     networks:
